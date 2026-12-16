@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import tempfile
 import unittest
@@ -19,7 +19,9 @@ from video_to_pdf import (
     _detect_hand_mask,
     _extract_printed_page_numbers,
     _hand_overlaps_page,
+    _parse_page_numbers_to_delete,
     _perceptual_hash,
+    _prompt_for_page_deletions,
     _remove_hand,
     _skin_color_mask,
     _straighten_page,
@@ -31,6 +33,194 @@ from video_to_pdf import (
 
 
 class VideoToPdfTests(unittest.TestCase):
+    def test_page_deletion_parser_accepts_ranges_and_requires_a_page_remain(
+        self,
+    ) -> None:
+        self.assertEqual(
+            _parse_page_numbers_to_delete("2, 4-6", page_count=6),
+            {2, 4, 5, 6},
+        )
+        with self.assertRaisesRegex(ValueError, "out of range"):
+            _parse_page_numbers_to_delete("7", page_count=6)
+        with self.assertRaisesRegex(ValueError, "At least one page"):
+            _parse_page_numbers_to_delete("1-6", page_count=6)
+
+    def test_interactive_page_prompt_retries_invalid_selection(self) -> None:
+        class InteractiveInput(StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        output = StringIO()
+        with (
+            patch("video_to_pdf.sys.stdin", InteractiveInput("1-3\n2\n")),
+            redirect_stdout(output),
+        ):
+            pages_to_delete = _prompt_for_page_deletions(page_count=3)
+
+        self.assertEqual(pages_to_delete, {2})
+        self.assertIn("At least one page must remain", output.getvalue())
+
+    def test_del_command_edits_existing_pdf_without_video_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            pdf_path = Path(temporary_directory) / "existing.pdf"
+            document = canvas.Canvas(str(pdf_path))
+            for page_number in range(1, 4):
+                document.drawString(40, 40, f"Original page {page_number}")
+                document.showPage()
+            document.save()
+
+            output = StringIO()
+            with (
+                patch("video_to_pdf.convert_video_to_pdf") as convert,
+                redirect_stdout(output),
+            ):
+                result = main(["del", str(pdf_path), "2,3"])
+
+            self.assertEqual(result, 0)
+            convert.assert_not_called()
+            self.assertIn("Deleted page(s) 2, 3", output.getvalue())
+            with pypdfium2.PdfDocument(str(pdf_path)) as edited_document:
+                self.assertEqual(len(edited_document), 1)
+                self.assertEqual(
+                    edited_document[0]
+                    .get_textpage()
+                    .get_text_range()
+                    .strip(),
+                    "Original page 1",
+                )
+
+    def test_single_command_splits_spreads_left_to_right_and_enhances_contrast(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            pdf_path = Path(temporary_directory) / "spread.pdf"
+            original = canvas.Canvas(str(pdf_path), pagesize=(200, 100))
+            original.setFillColorRGB(0.8, 0.8, 0.8)
+            original.rect(0, 0, 200, 100, fill=1, stroke=0)
+            original.setFillColorRGB(0.65, 0.65, 0.65)
+            original.rect(20, 20, 60, 60, fill=1, stroke=0)
+            original.rect(120, 20, 60, 60, fill=1, stroke=0)
+            original.setFillColorRGB(1, 0, 0)
+            original.rect(80, 42, 15, 16, fill=1, stroke=0)
+            original.setFillColorRGB(0, 0, 0)
+            original.rect(98, 42, 4, 16, fill=1, stroke=0)
+            original.setFillColorRGB(0, 0, 1)
+            original.rect(180, 42, 15, 16, fill=1, stroke=0)
+            original.showPage()
+            original.setFillColorRGB(0.8, 0.8, 0.8)
+            original.rect(0, 0, 200, 100, fill=1, stroke=0)
+            original.setFillColorRGB(0.65, 0.65, 0.65)
+            original.rect(20, 20, 60, 60, fill=1, stroke=0)
+            original.rect(120, 20, 60, 60, fill=1, stroke=0)
+            original.setFillColorRGB(0, 1, 0)
+            original.rect(80, 42, 15, 16, fill=1, stroke=0)
+            original.setFillColorRGB(1, 1, 0)
+            original.rect(180, 42, 15, 16, fill=1, stroke=0)
+            original.save()
+            original_bytes = pdf_path.read_bytes()
+
+            output = StringIO()
+            with (
+                patch("video_to_pdf.convert_video_to_pdf") as convert,
+                redirect_stdout(output),
+            ):
+                result = main(["single", str(pdf_path)])
+
+            output_path = pdf_path.with_name("spread_single.pdf")
+            self.assertEqual(result, 0)
+            self.assertIn(str(output_path), output.getvalue())
+            convert.assert_not_called()
+            self.assertEqual(pdf_path.read_bytes(), original_bytes)
+
+            with pypdfium2.PdfDocument(str(output_path)) as split_document:
+                self.assertEqual(len(split_document), 4)
+                left_page, right_page = [
+                    split_document[page_number]
+                    .render(scale=1)
+                    .to_pil()
+                    .convert("RGB")
+                    for page_number in range(2)
+                ]
+
+            background = np.asarray(left_page.getpixel((5, 5)), dtype=float)
+            text = np.asarray(left_page.getpixel((50, 50)), dtype=float)
+            original_spread = pypdfium2.PdfDocument(str(pdf_path))
+            try:
+                original_render = (
+                    original_spread[0]
+                    .render(scale=1)
+                    .to_pil()
+                    .convert("RGB")
+                )
+                original_background = np.asarray(
+                    original_render.getpixel((5, 5)), dtype=float
+                )
+                original_text = np.asarray(
+                    original_render.getpixel((50, 50)), dtype=float
+                )
+            finally:
+                original_spread.close()
+
+            self.assertGreater(
+                np.abs(background.mean() - text.mean()),
+                np.abs(original_background.mean() - original_text.mean()),
+            )
+            self.assertGreater(
+                left_page.getpixel((88, 50))[0],
+                left_page.getpixel((88, 50))[2],
+            )
+            self.assertGreater(
+                right_page.getpixel((88, 50))[2],
+                right_page.getpixel((88, 50))[0],
+            )
+            self.assertLess(left_page.getpixel((100, 50))[0], 80)
+            self.assertLess(right_page.getpixel((2, 50))[0], 80)
+            with pypdfium2.PdfDocument(str(output_path)) as split_document:
+                green_page = split_document[2].render(scale=1).to_pil()
+                yellow_page = split_document[3].render(scale=1).to_pil()
+            self.assertGreater(
+                green_page.getpixel((88, 50))[1],
+                green_page.getpixel((88, 50))[0],
+            )
+            self.assertGreater(
+                yellow_page.getpixel((88, 50))[0],
+                yellow_page.getpixel((88, 50))[2],
+            )
+
+    def test_single_command_refuses_to_overwrite_existing_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            pdf_path = Path(temporary_directory) / "spread.pdf"
+            document = canvas.Canvas(str(pdf_path))
+            document.showPage()
+            document.save()
+            output_path = pdf_path.with_name("spread_single.pdf")
+            output_path.write_bytes(b"keep this existing file")
+
+            error = StringIO()
+            with redirect_stderr(error):
+                result = main(["single", str(pdf_path)])
+
+            self.assertEqual(result, 1)
+            self.assertIn("already exists", error.getvalue())
+            self.assertEqual(
+                output_path.read_bytes(), b"keep this existing file"
+            )
+
+    def test_single_command_rejects_non_pdf_input(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "not-a-pdf.txt"
+            path.write_text("not a PDF", encoding="utf-8")
+            error = StringIO()
+            with (
+                patch("video_to_pdf.convert_video_to_pdf") as convert,
+                redirect_stderr(error),
+            ):
+                result = main(["single", str(path)])
+
+            self.assertEqual(result, 1)
+            self.assertIn("must end in .pdf", error.getvalue())
+            convert.assert_not_called()
+
     def test_page_number_ocr_uses_numbers_near_page_edges(self) -> None:
         frame = np.full((100, 100, 3), 255, dtype=np.uint8)
         mask = np.zeros(frame.shape[:2], dtype=np.uint8)
@@ -348,6 +538,7 @@ class VideoToPdfTests(unittest.TestCase):
             directory = Path(temporary_directory)
             video_path = directory / "book.avi"
             pdf_path = directory / "book.pdf"
+            edited_pdf_path = directory / "book-edited.pdf"
             writer = cv2.VideoWriter(
                 str(video_path),
                 cv2.VideoWriter_fourcc(*"MJPG"),
@@ -428,9 +619,13 @@ class VideoToPdfTests(unittest.TestCase):
                 ),
                 patch(
                     "video_to_pdf._extract_printed_page_numbers",
-                    side_effect=[(1,), (2,)],
+                    side_effect=[(1,), (2,), (1,), (2,)],
                 ),
                 patch("video_to_pdf._extract_page_text", return_value=None),
+                patch(
+                    "video_to_pdf._prompt_for_page_deletions",
+                    return_value=set(),
+                ),
                 patch(
                     "video_to_pdf.Image.fromarray",
                     side_effect=capture_page_image,
@@ -480,6 +675,55 @@ class VideoToPdfTests(unittest.TestCase):
             self.assertEqual(len(written_pages), 2)
             self.assertGreater(int(written_pages[0][0, 0, 0]), 180)
             self.assertGreater(int(written_pages[1][0, 0, 0]), 160)
+
+            edited_status = StringIO()
+            with (
+                patch("video_to_pdf._create_hand_landmarker"),
+                patch(
+                    "video_to_pdf._detect_hand_mask",
+                    side_effect=detect_hand,
+                ),
+                patch(
+                    "video_to_pdf._hand_overlaps_page",
+                    side_effect=lambda _frame, mask, _landmarks: bool(
+                        np.any(mask)
+                    ),
+                ),
+                patch(
+                    "video_to_pdf._sharpness",
+                    side_effect=lambda frame: float(frame[0, 0, 0]),
+                ),
+                patch(
+                    "video_to_pdf._extract_printed_page_numbers",
+                    side_effect=[(1,), (2,)],
+                ),
+                patch("video_to_pdf._extract_page_text", return_value=None),
+                patch(
+                    "video_to_pdf._prompt_for_page_deletions",
+                    return_value={2},
+                ),
+                redirect_stderr(edited_status),
+            ):
+                edited_result = main(
+                    [
+                        str(video_path),
+                        str(edited_pdf_path),
+                        "--sample-interval",
+                        "0.5",
+                    ]
+                )
+
+            self.assertEqual(edited_result, 0)
+            self.assertIn(
+                "Removed 1 page(s); 1 page(s) remain.",
+                edited_status.getvalue(),
+            )
+            with pypdfium2.PdfDocument(str(edited_pdf_path)) as document:
+                self.assertEqual(len(document), 1)
+                self.assertEqual(
+                    document[0].get_textpage().get_text_range().strip(),
+                    "1",
+                )
 
     def test_13_hand_appearances_produce_13_page_captures(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

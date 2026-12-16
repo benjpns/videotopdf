@@ -36,9 +36,12 @@ if no boundary is found, the full frame is used.
 The terminal shows conversion stages, frame-scan progress, the number of clear
 frames selected, detected hand appearances, pages removed as duplicates, and
 the final page count. Similar page images or OCR text are filtered, keeping the
-sharpest frame for each unique page. The output PDF numbers pages sequentially
-at the bottom and is checked to confirm every page is present and readable;
-the verified count is the number of unique pages after filtering.
+sharpest frame for each unique page. After the PDF is created and verified, an
+interactive terminal prompts for pages to delete (for example `2, 4-6`).
+Press Enter or type `q` to keep all pages. At least one page must remain. The
+edited PDF is renumbered and verified again. Non-interactive runs skip this
+prompt. The output PDF is checked to confirm every final page is present and
+readable.
 The first run downloads the MediaPipe hand model (about 8 MB) to the local
 application cache. Hand removal uses OpenCV inpainting and is approximate;
 MediaPipe may miss hands in some views. Use a smaller `--sample-interval` if
@@ -48,6 +51,31 @@ pages are turned quickly.
 python .\video_to_pdf.py .\book.mp4 .\book.pdf --sample-interval 1 --auto-crop
 python .\video_to_pdf.py --help
 ```
+
+To delete pages from an existing PDF without scanning the video, use the
+standalone `del` subcommand. Page numbers are one-based; lists and inclusive
+ranges are supported:
+
+```powershell
+python .\video_to_pdf.py del .\book.pdf "2,3"
+python .\video_to_pdf.py del .\book.pdf "2,4-6"
+```
+
+This edits the PDF in place after validating the result. It preserves page
+content, including any page numbers printed in the original footer.
+
+To split every two-page spread in an existing PDF into individual pages
+without opening or scanning a video, use the standalone `single` subcommand:
+
+```powershell
+python .\video_to_pdf.py single .\book.pdf
+```
+
+The command writes `book_single.pdf` beside the input, keeping the left page
+before the right page for each spread. It keeps a 2% overlap at the center fold
+and preserves all source pixels at the outer edges. It improves contrast,
+verifies that all output pages can be rendered, and never overwrites an existing
+output or the input PDF.
 
 The resulting PDF contains page images and is not searchable. OCR checks for
 missing printed page numbers; recognized text is not embedded in the PDF.

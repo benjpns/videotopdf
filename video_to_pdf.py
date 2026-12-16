@@ -18,9 +18,10 @@ from typing import Any, Sequence
 
 import cv2
 import numpy as np
+import pikepdf
 import pytesseract
 import pypdfium2
-from PIL import Image
+from PIL import Image, ImageOps
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
@@ -32,6 +33,8 @@ _HAND_RECHECK_INTERVAL_SECONDS = 0.1
 _HAND_CLEAR_CONFIRMATION_SAMPLES = 3
 _HAND_SKIN_OVERLAP_THRESHOLD = 0.0005
 _DUPLICATE_HASH_THRESHOLD = 8
+_SINGLE_PDF_RENDER_SCALE = 2.0
+_SINGLE_FOLD_OVERLAP_RATIO = 0.02
 
 
 @dataclass
@@ -781,6 +784,217 @@ def _verify_pdf_output(pdf_path: Path, expected_page_count: int) -> None:
                 )
 
 
+def _parse_page_numbers_to_delete(
+    selection: str, page_count: int
+) -> set[int]:
+    pages_to_delete: set[int] = set()
+    if not selection.strip():
+        return pages_to_delete
+
+    for item in selection.split(","):
+        item = item.strip()
+        if not item:
+            raise ValueError("Enter page numbers separated by commas.")
+        if "-" in item:
+            bounds = item.split("-")
+            if len(bounds) != 2 or not all(bound.strip() for bound in bounds):
+                raise ValueError(f"Invalid page range: {item}")
+            try:
+                first_page, last_page = (
+                    int(bound.strip()) for bound in bounds
+                )
+            except ValueError as error:
+                raise ValueError(f"Invalid page range: {item}") from error
+            if first_page > last_page:
+                raise ValueError(f"Page range must be ascending: {item}")
+            pages_to_delete.update(range(first_page, last_page + 1))
+        else:
+            try:
+                pages_to_delete.add(int(item))
+            except ValueError as error:
+                raise ValueError(f"Invalid page number: {item}") from error
+
+    invalid_pages = sorted(
+        page for page in pages_to_delete if page < 1 or page > page_count
+    )
+    if invalid_pages:
+        raise ValueError(
+            "Page number(s) out of range: "
+            + ", ".join(str(page) for page in invalid_pages)
+        )
+    if len(pages_to_delete) == page_count:
+        raise ValueError("At least one page must remain in the PDF.")
+    return pages_to_delete
+
+
+def delete_pdf_pages(pdf_path: Path, selection: str) -> int:
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
+    if pdf_path.suffix.lower() != ".pdf":
+        raise ValueError("Input filename must end in .pdf.")
+
+    pdf_path = pdf_path.resolve()
+    with pypdfium2.PdfDocument(str(pdf_path)) as document:
+        page_count = len(document)
+    pages_to_delete = _parse_page_numbers_to_delete(selection, page_count)
+    if not pages_to_delete:
+        raise ValueError("Specify at least one page to delete.")
+
+    temporary_pdf: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{pdf_path.stem}-",
+            suffix=".pdf",
+            dir=str(pdf_path.parent),
+            delete=False,
+        ) as temporary_file:
+            temporary_pdf = Path(temporary_file.name)
+
+        with pikepdf.Pdf.open(pdf_path) as document:
+            for page_number in sorted(pages_to_delete, reverse=True):
+                del document.pages[page_number - 1]
+            document.save(temporary_pdf)
+
+        remaining_count = page_count - len(pages_to_delete)
+        _verify_pdf_output(temporary_pdf, remaining_count)
+        os.replace(temporary_pdf, pdf_path)
+    except pikepdf.PdfError as error:
+        raise RuntimeError(f"Could not edit PDF: {error}") from error
+    finally:
+        if temporary_pdf is not None:
+            temporary_pdf.unlink(missing_ok=True)
+
+    deleted_pages = ", ".join(
+        str(page_number) for page_number in sorted(pages_to_delete)
+    )
+    print(
+        f"Deleted page(s) {deleted_pages} from {pdf_path}; "
+        f"{remaining_count} page(s) remain."
+    )
+    return remaining_count
+
+
+def split_pdf_spreads(pdf_path: Path) -> Path:
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
+    if pdf_path.suffix.lower() != ".pdf":
+        raise ValueError("Input filename must end in .pdf.")
+
+    input_path = pdf_path.resolve()
+    output_path = input_path.with_name(f"{input_path.stem}_single.pdf")
+    if output_path.exists():
+        raise FileExistsError(f"Output PDF already exists: {output_path}")
+
+    temporary_pdf: Path | None = None
+    try:
+        with pypdfium2.PdfDocument(str(input_path)) as source:
+            if not len(source):
+                raise ValueError("Input PDF contains no pages.")
+
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{output_path.stem}-",
+                suffix=".pdf",
+                dir=str(output_path.parent),
+                delete=False,
+            ) as temporary_file:
+                temporary_pdf = Path(temporary_file.name)
+
+            output = canvas.Canvas(str(temporary_pdf), pageCompression=1)
+            output_page_count = 0
+            for page in source:
+                rendered = page.render(scale=_SINGLE_PDF_RENDER_SCALE).to_pil()
+                spread = ImageOps.autocontrast(
+                    rendered.convert("RGB"), cutoff=1
+                )
+                split_x = spread.width // 2
+                if split_x == 0:
+                    raise ValueError(
+                        "Input PDF has a page too narrow to split into two "
+                        "pages."
+                    )
+                fold_overlap = max(
+                    1,
+                    round(spread.width * _SINGLE_FOLD_OVERLAP_RATIO / 2),
+                )
+
+                for start_x, end_x in (
+                    (0, min(spread.width, split_x + fold_overlap)),
+                    (max(0, split_x - fold_overlap), spread.width),
+                ):
+                    single_page = spread.crop(
+                        (start_x, 0, end_x, spread.height)
+                    )
+                    page_width = single_page.width / _SINGLE_PDF_RENDER_SCALE
+                    page_height = single_page.height / _SINGLE_PDF_RENDER_SCALE
+                    output.setPageSize((page_width, page_height))
+                    output.drawImage(
+                        ImageReader(single_page),
+                        0,
+                        0,
+                        width=page_width,
+                        height=page_height,
+                    )
+                    output.showPage()
+                    output_page_count += 1
+            output.save()
+
+        _verify_pdf_output(temporary_pdf, output_page_count)
+        os.link(temporary_pdf, output_path)
+    finally:
+        if temporary_pdf is not None:
+            temporary_pdf.unlink(missing_ok=True)
+
+    print(
+        f"Split PDF into {output_page_count} page(s): {output_path}"
+    )
+    return output_path
+
+
+def _prompt_for_page_deletions(page_count: int) -> set[int]:
+    if not sys.stdin.isatty():
+        return set()
+
+    while True:
+        try:
+            selection = input(
+                "Enter pages to delete (e.g. 2, 4-6; Enter keeps all, "
+                "q cancels): "
+            ).strip()
+        except EOFError:
+            print("\nNo input received; keeping all pages.")
+            return set()
+        if selection.casefold() in {"", "q", "quit", "all"}:
+            return set()
+        try:
+            return _parse_page_numbers_to_delete(selection, page_count)
+        except ValueError as error:
+            print(f"Invalid selection: {error}")
+
+
+def _write_pdf_from_images(
+    page_paths: list[Path], pdf_path: Path, dpi: int
+) -> None:
+    document = canvas.Canvas(str(pdf_path), pageCompression=1)
+    footer_height = 24
+    for page_number, page_path in enumerate(page_paths, start=1):
+        with Image.open(page_path) as image:
+            width, height = image.size
+        image_size = (width * 72 / dpi, height * 72 / dpi)
+        page_size = (image_size[0], image_size[1] + footer_height)
+        document.setPageSize(page_size)
+        document.drawImage(
+            ImageReader(str(page_path)),
+            0,
+            footer_height,
+            width=image_size[0],
+            height=image_size[1],
+        )
+        document.setFont("Helvetica", 9)
+        document.drawCentredString(page_size[0] / 2, 7, str(page_number))
+        document.showPage()
+    document.save()
+
+
 def _sharpness(image: np.ndarray) -> float:
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
@@ -1073,6 +1287,7 @@ def convert_video_to_pdf(
     output_path = pdf_path.resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fallback_count = 0
+    fallback_by_page: list[bool] = []
     hand_removed_count = sum(
         bool(np.any(candidate.hand_mask)) for candidate in selected_frames
     )
@@ -1085,6 +1300,8 @@ def convert_video_to_pdf(
         for page_number, candidate in enumerate(selected_frames, start=1):
             frame = candidate.cleaned_frame
             page = _straighten_page(frame) if auto_crop else None
+            page_fallback = auto_crop and page is None
+            fallback_by_page.append(page_fallback)
             if auto_crop and page is None:
                 fallback_count += 1
                 page = frame
@@ -1098,28 +1315,43 @@ def convert_video_to_pdf(
             page_paths.append(page_path)
 
         temporary_pdf = temporary_path / "output.pdf"
-        document = canvas.Canvas(str(temporary_pdf), pageCompression=1)
-        footer_height = 24
-        for page_number, page_path in enumerate(page_paths, start=1):
-            with Image.open(page_path) as image:
-                width, height = image.size
-            image_size = (width * 72 / dpi, height * 72 / dpi)
-            page_size = (image_size[0], image_size[1] + footer_height)
-            document.setPageSize(page_size)
-            document.drawImage(
-                ImageReader(str(page_path)),
-                0,
-                footer_height,
-                width=image_size[0],
-                height=image_size[1],
-            )
-            document.setFont("Helvetica", 9)
-            document.drawCentredString(page_size[0] / 2, 7, str(page_number))
-            document.showPage()
-        document.save()
+        _write_pdf_from_images(page_paths, temporary_pdf, dpi)
         _status("PDF quality check: verifying every output page...")
         _verify_pdf_output(temporary_pdf, len(page_paths))
         os.replace(temporary_pdf, output_path)
+
+        print(
+            f"\nPDF created and verified: {output_path} "
+            f"({len(page_paths)} page(s))."
+        )
+        pages_to_delete = _prompt_for_page_deletions(len(page_paths))
+        if pages_to_delete:
+            kept_indexes = [
+                index
+                for index in range(len(page_paths))
+                if index + 1 not in pages_to_delete
+            ]
+            kept_page_paths = [page_paths[index] for index in kept_indexes]
+            edited_pdf = temporary_path / "edited.pdf"
+            _write_pdf_from_images(kept_page_paths, edited_pdf, dpi)
+            _status("PDF quality check: verifying edited pages...")
+            _verify_pdf_output(edited_pdf, len(kept_page_paths))
+            os.replace(edited_pdf, output_path)
+            page_paths = kept_page_paths
+            selected_frames = [
+                selected_frames[index] for index in kept_indexes
+            ]
+            fallback_count = sum(
+                fallback_by_page[index] for index in kept_indexes
+            )
+            hand_removed_count = sum(
+                bool(np.any(candidate.hand_mask))
+                for candidate in selected_frames
+            )
+            _status(
+                f"Removed {len(pages_to_delete)} page(s); "
+                f"{len(page_paths)} page(s) remain."
+            )
 
     _status(
         f"PDF quality check passed: all {len(page_paths)} page(s) are present "
@@ -1148,7 +1380,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Convert a book-page video into an image-based PDF, keeping the "
             "sharpest clear frame between hand appearances and filtering "
             "duplicate pages."
-        )
+        ),
+        epilog=(
+            "Standalone commands (operate on an existing PDF only): "
+            "video_to_pdf.py del <pdf> <pages>; "
+            "video_to_pdf.py single <pdf>"
+        ),
     )
     parser.add_argument("video", type=Path, help="Input video file")
     parser.add_argument("pdf", type=Path, help="Output PDF file")
@@ -1176,9 +1413,65 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_delete_pages_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} del",
+        description="Delete pages from an existing PDF without video scanning.",
+    )
+    parser.add_argument("pdf", type=Path, help="PDF file to edit in place")
+    parser.add_argument(
+        "pages",
+        help='Page numbers/ranges to delete, e.g. "2,3" or "2,4-6"',
+    )
+    return parser
+
+
+def build_single_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} single",
+        description=(
+            "Split every two-page spread in an existing PDF into separate "
+            "left and right pages, with improved contrast."
+        ),
+    )
+    parser.add_argument("pdf", type=Path, help="Input PDF file")
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    command_line = list(sys.argv[1:] if argv is None else argv)
+    if command_line and command_line[0].casefold() == "del":
+        delete_parser = build_delete_pages_parser()
+        arguments = delete_parser.parse_args(command_line[1:])
+        try:
+            delete_pdf_pages(arguments.pdf, arguments.pages)
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            pikepdf.PdfError,
+        ) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    if command_line and command_line[0].casefold() == "single":
+        single_parser = build_single_parser()
+        arguments = single_parser.parse_args(command_line[1:])
+        try:
+            split_pdf_spreads(arguments.pdf)
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            pypdfium2.PdfiumError,
+        ) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        return 0
+
     parser = build_parser()
-    arguments = parser.parse_args(argv)
+    arguments = parser.parse_args(command_line)
     try:
         convert_video_to_pdf(
             arguments.video,
