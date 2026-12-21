@@ -39,9 +39,10 @@ the final page count. Similar page images or OCR text are filtered, keeping the
 sharpest frame for each unique page. After the PDF is created and verified, an
 interactive terminal prompts for pages to delete (for example `2, 4-6`).
 Press Enter or type `q` to keep all pages. At least one page must remain. The
-edited PDF is renumbered and verified again. Non-interactive runs skip this
-prompt. The output PDF is checked to confirm every final page is present and
-readable.
+edited PDF is verified again. The app does not add its own page numbers;
+printed numbers in the original page images remain unchanged. Non-interactive
+runs skip this prompt. The output PDF is checked to confirm every final page is
+present and readable.
 The first run downloads the MediaPipe hand model (about 8 MB) to the local
 application cache. Hand removal uses OpenCV inpainting and is approximate;
 MediaPipe may miss hands in some views. Use a smaller `--sample-interval` if
@@ -51,6 +52,27 @@ pages are turned quickly.
 python .\video_to_pdf.py .\book.mp4 .\book.pdf --sample-interval 1 --auto-crop
 python .\video_to_pdf.py --help
 ```
+
+## Web interface
+
+Launch the Streamlit interface from the project folder:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run .\app.py --server.address 127.0.0.1
+```
+
+The browser interface supports creating a PDF, checking printed page numbers,
+recovering pages from a source video, splitting two-page spreads, and deleting
+selected PDF pages. It downloads processed files without changing the uploaded
+originals. Tesseract OCR must still be installed separately and available on
+`PATH` for page-number checks and recovery.
+The Create a PDF screen includes recording guidance for steady framing, even
+lighting, a simple background, and using a visible hand movement for each page
+turn.
+During conversion, the interface reports frame-scanning and PDF-building
+progress, including duplicate-page filtering. File upload controls are in the
+sidebar. It lists PDFs uploaded or created during the session and lets users
+select, download, or delete them.
 
 To delete pages from an existing PDF without scanning the video, use the
 standalone `del` subcommand. Page numbers are one-based; lists and inclusive
@@ -76,6 +98,27 @@ before the right page for each spread. It keeps a 2% overlap at the center fold
 and preserves all source pixels at the outer edges. It improves contrast,
 verifies that all output pages can be rendered, and never overwrites an existing
 output or the input PDF.
+
+To scan an existing PDF for missing printed page numbers, use `missing`:
+
+```powershell
+python .\video_to_pdf.py missing .\book.pdf
+python .\video_to_pdf.py missing .\book_single.pdf --video .\book.MOV
+```
+
+To automatically search the source video for those missing pages, prompt for
+confirmation, and insert them at the right position in the PDF, use
+`add-missing`:
+
+```powershell
+python .\video_to_pdf.py add-missing .\book.MOV .\book.pdf
+python .\video_to_pdf.py add-missing .\book.MOV .\book_single.pdf --pages "12,13" --yes
+```
+
+`add-missing` detects whether the PDF uses two-page spreads or single pages,
+locates matching frames in the source video (preferring unobstructed frames),
+splits spreads when updating a single-page PDF, verifies the updated PDF, and
+saves it in place.
 
 The resulting PDF contains page images and is not searchable. OCR checks for
 missing printed page numbers; recognized text is not embedded in the PDF.

@@ -14,7 +14,7 @@ import zipfile
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -35,6 +35,44 @@ _HAND_SKIN_OVERLAP_THRESHOLD = 0.0005
 _DUPLICATE_HASH_THRESHOLD = 8
 _SINGLE_PDF_RENDER_SCALE = 2.0
 _SINGLE_FOLD_OVERLAP_RATIO = 0.02
+_PDF_SYNTHETIC_FOOTER_HEIGHT_PT = 24
+_PDF_OCR_RENDER_SCALE = 2.0
+_RECOVERY_SCAN_INTERVAL_SECONDS = 0.1
+
+
+@dataclass
+class MissingPageGap:
+    missing_numbers: tuple[int, ...]
+    insert_before_pdf_index: int
+    prev_pdf_page: int | None
+    prev_printed: int | None
+    next_pdf_page: int | None
+    next_printed: int | None
+    unreadable_pdf_pages_between: tuple[int, ...] = ()
+
+
+@dataclass
+class PdfMissingReport:
+    pdf_path: Path
+    page_count: int
+    is_spread: bool
+    has_synthetic_footer: bool
+    page_numbers: list[tuple[int, ...] | None]
+    unreadable_pdf_pages: list[int]
+    gaps: list[MissingPageGap]
+
+
+@dataclass
+class RecoveredVideoPage:
+    printed_numbers: tuple[int, ...]
+    missing_numbers: tuple[int, ...]
+    insert_before_pdf_index: int
+    frame: np.ndarray
+    cleaned_frame: np.ndarray
+    hand_mask: np.ndarray
+    sharpness: float
+    timestamp_seconds: float
+    hand_obstructed: bool
 
 
 @dataclass
@@ -584,6 +622,270 @@ def _check_page_number_sequence(
     return True
 
 
+def _extract_single_printed_page_number(page: np.ndarray) -> tuple[int, ...] | None:
+    """Read a printed page number from a single-page book image."""
+    height, width = page.shape[:2]
+    if height == 0 or width == 0:
+        return None
+
+    left, right, center = _read_page_number_edges(page)
+    edge_candidates = [number for number in (left, right, center) if number is not None]
+    if len(set(edge_candidates)) == 1 and edge_candidates:
+        return (edge_candidates[0],)
+
+    regions = (
+        (0, round(width * 0.35)),
+        (round(width * 0.65), width),
+        (round(width * 0.3), round(width * 0.7)),
+    )
+    readings: list[int] = []
+    for x0, x1 in regions:
+        number = _read_page_number_region(page, x0, x1, use_otsu=True)
+        if number is None:
+            number = _read_page_number_region(page, x0, x1, use_otsu=False)
+        if number is not None:
+            readings.append(number)
+    if len(set(readings)) == 1 and readings:
+        return (readings[0],)
+    for candidate in (left, right, center):
+        if candidate is not None:
+            return (candidate,)
+    return (readings[0],) if len(readings) == 1 else None
+
+
+def _pdf_page_has_synthetic_footer(
+    pdf_page: Any, rendered_bgr: np.ndarray, render_scale: float
+) -> bool:
+    footer_px = round(_PDF_SYNTHETIC_FOOTER_HEIGHT_PT * render_scale)
+    if footer_px <= 0 or rendered_bgr.shape[0] <= footer_px * 3:
+        return False
+    text = pdf_page.get_textpage().get_text_range().strip()
+    if text.isdecimal():
+        return True
+    strip = rendered_bgr[-footer_px:, :]
+    width = strip.shape[1]
+    left_margin = strip[:, : max(1, round(width * 0.35))]
+    center = strip[:, round(width * 0.35) : round(width * 0.65)]
+    right_margin = strip[:, min(width - 1, round(width * 0.65)) :]
+    return bool(
+        np.mean(left_margin) >= 252
+        and np.mean(right_margin) >= 252
+        and np.min(left_margin) >= 240
+        and np.min(right_margin) >= 240
+        and center.size > 0
+        and np.min(center) < 180
+    )
+
+
+def _render_pdf_page_bgr(
+    pdf_page: Any,
+    scale: float = _PDF_OCR_RENDER_SCALE,
+    *,
+    strip_footer: bool = False,
+) -> np.ndarray:
+    pil_image = pdf_page.render(scale=scale).to_pil().convert("RGB")
+    bgr = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
+    if strip_footer:
+        footer_px = round(_PDF_SYNTHETIC_FOOTER_HEIGHT_PT * scale)
+        if bgr.shape[0] > footer_px * 3:
+            bgr = bgr[:-footer_px, :]
+    return bgr
+
+
+def _select_consistent_page_sequence(
+    raw_numbers: list[tuple[int, ...] | None],
+) -> list[tuple[int, ...] | None]:
+    """Filter isolated OCR outliers using longest monotonic progression."""
+    indexed = [
+        (index, numbers)
+        for index, numbers in enumerate(raw_numbers)
+        if numbers is not None
+    ]
+    if len(indexed) <= 1:
+        return list(raw_numbers)
+
+    n = len(indexed)
+    best_score = [10.0] * n
+    previous_idx = [-1] * n
+
+    for current in range(n):
+        curr_pdf_idx, curr_nums = indexed[current]
+        for prev in range(current):
+            prev_pdf_idx, prev_nums = indexed[prev]
+            if curr_nums[0] <= prev_nums[-1]:
+                continue
+            pdf_step = curr_pdf_idx - prev_pdf_idx
+            page_gap = curr_nums[0] - prev_nums[-1]
+            expected_step = pdf_step * max(1, len(curr_nums))
+            score = best_score[prev] + 10.0
+            if page_gap == 1:
+                score += 5.0
+            elif page_gap > max(20, pdf_step * 10):
+                score -= 12.0
+            else:
+                score -= 0.05 * abs(page_gap - expected_step)
+            if score > best_score[current]:
+                best_score[current] = score
+                previous_idx[current] = prev
+
+    best_end = max(range(n), key=lambda idx: best_score[idx])
+    kept_indices: set[int] = set()
+    cursor = best_end
+    while cursor != -1:
+        kept_indices.add(indexed[cursor][0])
+        cursor = previous_idx[cursor]
+
+    return [
+        numbers if index in kept_indices else None
+        for index, numbers in enumerate(raw_numbers)
+    ]
+
+
+def _compute_missing_gaps(
+    cleaned_numbers: list[tuple[int, ...] | None],
+) -> list[MissingPageGap]:
+    readable = [
+        (index, numbers)
+        for index, numbers in enumerate(cleaned_numbers)
+        if numbers is not None
+    ]
+    gaps: list[MissingPageGap] = []
+    for (prev_idx, prev_nums), (next_idx, next_nums) in zip(
+        readable, readable[1:]
+    ):
+        prev_last = prev_nums[-1]
+        next_first = next_nums[0]
+        if next_first > prev_last + 1:
+            unreadable_between = tuple(
+                idx + 1
+                for idx in range(prev_idx + 1, next_idx)
+                if cleaned_numbers[idx] is None
+            )
+            gaps.append(
+                MissingPageGap(
+                    missing_numbers=tuple(range(prev_last + 1, next_first)),
+                    insert_before_pdf_index=next_idx,
+                    prev_pdf_page=prev_idx + 1,
+                    prev_printed=prev_last,
+                    next_pdf_page=next_idx + 1,
+                    next_printed=next_first,
+                    unreadable_pdf_pages_between=unreadable_between,
+                )
+            )
+    return gaps
+
+
+def find_missing_pdf_pages(
+    pdf_path: Path, *, report: bool = True
+) -> PdfMissingReport:
+    """Scan an existing PDF for printed page numbers and report missing gaps."""
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
+    if pdf_path.suffix.lower() != ".pdf":
+        raise ValueError("Input filename must end in .pdf.")
+
+    resolved_path = pdf_path.resolve()
+    raw_numbers: list[tuple[int, ...] | None] = []
+    aspect_ratios: list[float] = []
+    footer_votes = 0
+
+    with pypdfium2.PdfDocument(str(resolved_path)) as document:
+        page_count = len(document)
+        if page_count == 0:
+            raise ValueError("Input PDF contains no pages.")
+        for pdf_page in document:
+            width_pt, height_pt = pdf_page.get_size()
+            if height_pt > 0:
+                aspect_ratios.append(width_pt / height_pt)
+            full_bgr = _render_pdf_page_bgr(
+                pdf_page, scale=_PDF_OCR_RENDER_SCALE, strip_footer=False
+            )
+            has_footer = _pdf_page_has_synthetic_footer(
+                pdf_page, full_bgr, _PDF_OCR_RENDER_SCALE
+            )
+            if has_footer:
+                footer_votes += 1
+            ocr_bgr = (
+                _render_pdf_page_bgr(
+                    pdf_page, scale=_PDF_OCR_RENDER_SCALE, strip_footer=True
+                )
+                if has_footer
+                else full_bgr
+            )
+            page_is_spread = (width_pt / height_pt > 1.25) if height_pt > 0 else False
+            if page_is_spread:
+                empty_mask = np.zeros(ocr_bgr.shape[:2], dtype=np.uint8)
+                numbers = _extract_printed_page_numbers(
+                    FrameCandidate(ocr_bgr, empty_mask, empty_mask, ocr_bgr, 1.0)
+                )
+            else:
+                numbers = _extract_single_printed_page_number(ocr_bgr)
+            raw_numbers.append(numbers)
+
+    is_spread = (
+        float(np.median(aspect_ratios)) > 1.25 if aspect_ratios else False
+    )
+    has_synthetic_footer = footer_votes > page_count / 2
+    cleaned_numbers = _select_consistent_page_sequence(raw_numbers)
+    unreadable_pdf_pages = [
+        index + 1
+        for index, numbers in enumerate(cleaned_numbers)
+        if numbers is None
+    ]
+    gaps = _compute_missing_gaps(cleaned_numbers)
+
+    pdf_report = PdfMissingReport(
+        pdf_path=resolved_path,
+        page_count=page_count,
+        is_spread=is_spread,
+        has_synthetic_footer=has_synthetic_footer,
+        page_numbers=cleaned_numbers,
+        unreadable_pdf_pages=unreadable_pdf_pages,
+        gaps=gaps,
+    )
+    if report:
+        layout_label = "spread" if is_spread else "single-page"
+        readable_count = page_count - len(unreadable_pdf_pages)
+        print(
+            f"Inspected {resolved_path} ({page_count} {layout_label} PDF page(s); "
+            f"read printed numbers on {readable_count}/{page_count} page(s))."
+        )
+        if gaps:
+            for gap in gaps:
+                missing_text = (
+                    str(gap.missing_numbers[0])
+                    if len(gap.missing_numbers) == 1
+                    else f"{gap.missing_numbers[0]}-{gap.missing_numbers[-1]}"
+                )
+                note = ""
+                if gap.unreadable_pdf_pages_between:
+                    unreadable_str = ", ".join(
+                        str(p) for p in gap.unreadable_pdf_pages_between
+                    )
+                    note = (
+                        f" (note: unreadable PDF page(s) {unreadable_str} "
+                        "lie between these pages)"
+                    )
+                print(
+                    f"  Missing printed page(s): {missing_text} "
+                    f"(between PDF page {gap.prev_pdf_page} [printed "
+                    f"{gap.prev_printed}] and PDF page {gap.next_pdf_page} "
+                    f"[printed {gap.next_printed}]){note}"
+                )
+        elif readable_count == 0:
+            print(
+                "Warning: OCR could not read any printed page numbers in the PDF."
+            )
+        else:
+            print("No missing printed page gaps detected.")
+        if unreadable_pdf_pages:
+            print(
+                "Unreadable PDF page(s): "
+                + ", ".join(str(page) for page in unreadable_pdf_pages)
+            )
+    return pdf_report
+
+
 def _page_fingerprint(
     candidate: FrameCandidate, recognized_text: str
 ) -> PageFingerprint:
@@ -784,12 +1086,10 @@ def _verify_pdf_output(pdf_path: Path, expected_page_count: int) -> None:
                 )
 
 
-def _parse_page_numbers_to_delete(
-    selection: str, page_count: int
-) -> set[int]:
-    pages_to_delete: set[int] = set()
+def _parse_int_ranges(selection: str) -> set[int]:
+    numbers: set[int] = set()
     if not selection.strip():
-        return pages_to_delete
+        return numbers
 
     for item in selection.split(","):
         item = item.strip()
@@ -807,12 +1107,21 @@ def _parse_page_numbers_to_delete(
                 raise ValueError(f"Invalid page range: {item}") from error
             if first_page > last_page:
                 raise ValueError(f"Page range must be ascending: {item}")
-            pages_to_delete.update(range(first_page, last_page + 1))
+            numbers.update(range(first_page, last_page + 1))
         else:
             try:
-                pages_to_delete.add(int(item))
+                numbers.add(int(item))
             except ValueError as error:
                 raise ValueError(f"Invalid page number: {item}") from error
+    return numbers
+
+
+def _parse_page_numbers_to_delete(
+    selection: str, page_count: int
+) -> set[int]:
+    pages_to_delete = _parse_int_ranges(selection)
+    if not pages_to_delete:
+        return pages_to_delete
 
     invalid_pages = sorted(
         page for page in pages_to_delete if page < 1 or page > page_count
@@ -874,6 +1183,23 @@ def delete_pdf_pages(pdf_path: Path, selection: str) -> int:
     return remaining_count
 
 
+def _split_spread_image(
+    spread: Image.Image,
+) -> tuple[Image.Image, Image.Image]:
+    split_x = spread.width // 2
+    if split_x == 0:
+        raise ValueError(
+            "Input PDF has a page too narrow to split into two pages."
+        )
+    fold_overlap = max(
+        1,
+        round(spread.width * _SINGLE_FOLD_OVERLAP_RATIO / 2),
+    )
+    left = spread.crop((0, 0, min(spread.width, split_x + fold_overlap), spread.height))
+    right = spread.crop((max(0, split_x - fold_overlap), 0, spread.width, spread.height))
+    return left, right
+
+
 def split_pdf_spreads(pdf_path: Path) -> Path:
     if not pdf_path.is_file():
         raise FileNotFoundError(f"PDF file does not exist: {pdf_path}")
@@ -906,24 +1232,7 @@ def split_pdf_spreads(pdf_path: Path) -> Path:
                 spread = ImageOps.autocontrast(
                     rendered.convert("RGB"), cutoff=1
                 )
-                split_x = spread.width // 2
-                if split_x == 0:
-                    raise ValueError(
-                        "Input PDF has a page too narrow to split into two "
-                        "pages."
-                    )
-                fold_overlap = max(
-                    1,
-                    round(spread.width * _SINGLE_FOLD_OVERLAP_RATIO / 2),
-                )
-
-                for start_x, end_x in (
-                    (0, min(spread.width, split_x + fold_overlap)),
-                    (max(0, split_x - fold_overlap), spread.width),
-                ):
-                    single_page = spread.crop(
-                        (start_x, 0, end_x, spread.height)
-                    )
+                for single_page in _split_spread_image(spread):
                     page_width = single_page.width / _SINGLE_PDF_RENDER_SCALE
                     page_height = single_page.height / _SINGLE_PDF_RENDER_SCALE
                     output.setPageSize((page_width, page_height))
@@ -948,6 +1257,620 @@ def split_pdf_spreads(pdf_path: Path) -> Path:
         f"Split PDF into {output_page_count} page(s): {output_path}"
     )
     return output_path
+
+
+def _insertion_index_for_printed_page(
+    target_page: int, page_numbers: list[tuple[int, ...] | None]
+) -> int:
+    for pdf_index, numbers in enumerate(page_numbers):
+        if numbers is not None and numbers[0] > target_page:
+            return pdf_index
+    return len(page_numbers)
+
+
+def _merge_frame_windows(
+    windows: list[tuple[int, int]], max_frame: int
+) -> list[tuple[int, int]]:
+    if not windows:
+        return []
+    clamped = sorted(
+        (max(0, start), min(max_frame, end))
+        for start, end in windows
+        if start <= end
+    )
+    merged: list[tuple[int, int]] = []
+    for start, end in clamped:
+        if not merged or start > merged[-1][1] + 1:
+            merged.append((start, end))
+        else:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+    return merged
+
+
+def _build_pdf_anchor_fingerprints(
+    pdf_path: Path, anchor_pdf_pages: set[int]
+) -> dict[int, PageFingerprint]:
+    fingerprints: dict[int, PageFingerprint] = {}
+    if not anchor_pdf_pages:
+        return fingerprints
+    with pypdfium2.PdfDocument(str(pdf_path)) as document:
+        for pdf_page_number in sorted(anchor_pdf_pages):
+            if not 1 <= pdf_page_number <= len(document):
+                continue
+            bgr = _render_pdf_page_bgr(
+                document[pdf_page_number - 1],
+                scale=1.0,
+                strip_footer=False,
+            )
+            empty_mask = np.zeros(bgr.shape[:2], dtype=np.uint8)
+            fingerprints[pdf_page_number] = _page_fingerprint(
+                FrameCandidate(bgr, empty_mask, empty_mask, bgr, 1.0), ""
+            )
+    return fingerprints
+
+
+def _find_video_search_windows(
+    capture: cv2.VideoCapture,
+    fps: float,
+    total_frame_count: int,
+    pdf_report: PdfMissingReport,
+    target_gaps: list[MissingPageGap],
+) -> list[tuple[int, int]]:
+    anchor_pages: set[int] = set()
+    for gap in target_gaps:
+        if gap.prev_pdf_page is not None:
+            anchor_pages.add(gap.prev_pdf_page)
+        if gap.next_pdf_page is not None:
+            anchor_pages.add(gap.next_pdf_page)
+    anchors = _build_pdf_anchor_fingerprints(pdf_report.pdf_path, anchor_pages)
+    if not anchors:
+        return [(0, total_frame_count - 1)]
+
+    matched_frames: dict[int, list[int]] = {page: [] for page in anchors}
+    coarse_step = max(1, round(fps * 0.5))
+    capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    frame_number = 0
+    while frame_number < total_frame_count:
+        ok, frame = capture.read()
+        if not ok:
+            break
+        if frame_number % coarse_step == 0:
+            empty_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            frame_fp = _page_fingerprint(
+                FrameCandidate(frame, empty_mask, empty_mask, frame, 1.0), ""
+            )
+            for anchor_page, anchor_fp in anchors.items():
+                hash_distance = np.count_nonzero(
+                    frame_fp.perceptual_hash != anchor_fp.perceptual_hash
+                )
+                if hash_distance <= 24 and _registered_pages_match(
+                    anchor_fp, frame_fp
+                ):
+                    matched_frames[anchor_page].append(frame_number)
+        frame_number += 1
+
+    margin = max(1, round(fps * 3.0))
+    windows: list[tuple[int, int]] = []
+    for gap in target_gaps:
+        prev_hits = (
+            matched_frames.get(gap.prev_pdf_page, [])
+            if gap.prev_pdf_page is not None
+            else []
+        )
+        next_hits = (
+            matched_frames.get(gap.next_pdf_page, [])
+            if gap.next_pdf_page is not None
+            else []
+        )
+        if prev_hits and next_hits and min(prev_hits) <= max(next_hits):
+            windows.append((min(prev_hits) - margin, max(next_hits) + margin))
+        elif prev_hits:
+            windows.append((min(prev_hits) - margin, total_frame_count - 1))
+        elif next_hits:
+            windows.append((0, max(next_hits) + margin))
+        else:
+            return [(0, total_frame_count - 1)]
+    return _merge_frame_windows(windows, total_frame_count - 1)
+
+
+def _scan_video_windows_for_pages(
+    capture: cv2.VideoCapture,
+    fps: float,
+    windows: list[tuple[int, int]],
+    step: int,
+    target_to_insert_index: dict[int, int],
+    hand_landmarker: Any | None,
+) -> dict[tuple[tuple[int, ...], int], RecoveredVideoPage]:
+    best_by_key: dict[tuple[tuple[int, ...], int], RecoveredVideoPage] = {}
+    last_timestamp_ms = -1
+
+    for start_frame, end_frame in windows:
+        capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        previous_thumb: np.ndarray | None = None
+        frame_number = start_frame
+        while frame_number <= end_frame:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if (frame_number - start_frame) % step == 0:
+                thumb = cv2.resize(
+                    cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+                    (160, 90),
+                    interpolation=cv2.INTER_AREA,
+                )
+                if (
+                    previous_thumb is None
+                    or float(np.mean(cv2.absdiff(thumb, previous_thumb))) >= 0.8
+                ):
+                    previous_thumb = thumb
+                    empty_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+                    numbers = _extract_printed_page_numbers(
+                        FrameCandidate(frame, empty_mask, empty_mask, frame, 1.0)
+                    )
+                    if numbers is not None:
+                        matched = tuple(
+                            num
+                            for num in numbers
+                            if num in target_to_insert_index
+                        )
+                        if matched:
+                            sharpness = _sharpness(frame)
+                            if hand_landmarker is not None:
+                                timestamp_ms = max(
+                                    last_timestamp_ms + 1,
+                                    round(frame_number * 1000 / fps),
+                                )
+                                last_timestamp_ms = timestamp_ms
+                                hand_mask, landmark_mask = _detect_hand_mask(
+                                    frame, hand_landmarker, timestamp_ms
+                                )
+                                hand_obstructed = _hand_overlaps_page(
+                                    frame, hand_mask, landmark_mask
+                                )
+                            else:
+                                hand_mask = empty_mask
+                                hand_obstructed = False
+
+                            insert_idx = min(
+                                target_to_insert_index[num] for num in matched
+                            )
+                            key = (numbers, insert_idx)
+                            candidate_score = (not hand_obstructed, sharpness)
+                            existing = best_by_key.get(key)
+                            existing_score = (
+                                (not existing.hand_obstructed, existing.sharpness)
+                                if existing is not None
+                                else None
+                            )
+                            if existing is None or candidate_score > existing_score:
+                                best_by_key[key] = RecoveredVideoPage(
+                                    printed_numbers=numbers,
+                                    missing_numbers=matched,
+                                    insert_before_pdf_index=insert_idx,
+                                    frame=frame.copy(),
+                                    cleaned_frame=frame,
+                                    hand_mask=hand_mask,
+                                    sharpness=sharpness,
+                                    timestamp_seconds=frame_number / fps,
+                                    hand_obstructed=hand_obstructed,
+                                )
+            frame_number += 1
+    return best_by_key
+
+
+def _search_video_for_missing_pages(
+    video_path: Path,
+    pdf_report: PdfMissingReport,
+    target_gaps: list[MissingPageGap],
+) -> tuple[list[RecoveredVideoPage], list[int]]:
+    target_to_insert_index: dict[int, int] = {}
+    unreadable_by_target: dict[int, tuple[int, ...]] = {}
+    for gap in target_gaps:
+        for num in gap.missing_numbers:
+            target_to_insert_index[num] = gap.insert_before_pdf_index
+            if gap.unreadable_pdf_pages_between:
+                unreadable_by_target[num] = gap.unreadable_pdf_pages_between
+
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        capture.release()
+        raise ValueError(f"Could not open video: {video_path}")
+
+    fps = float(capture.get(cv2.CAP_PROP_FPS))
+    if not np.isfinite(fps) or fps <= 0:
+        capture.release()
+        raise ValueError("Could not determine the video's frame rate.")
+    reported_frame_count = float(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+    total_frame_count = (
+        int(reported_frame_count)
+        if np.isfinite(reported_frame_count) and reported_frame_count > 0
+        else 0
+    )
+    if total_frame_count <= 0:
+        capture.release()
+        raise ValueError("Could not determine the video's frame count.")
+
+    hand_landmarker: Any | None = None
+    try:
+        try:
+            hand_landmarker = _create_hand_landmarker()
+        except RuntimeError as error:
+            _status(
+                f"Warning: hand detector unavailable ({error}); "
+                "selecting sharpest OCR match."
+            )
+
+        windows = _find_video_search_windows(
+            capture, fps, total_frame_count, pdf_report, target_gaps
+        )
+        step = max(1, round(fps * _RECOVERY_SCAN_INTERVAL_SECONDS))
+        best_by_key = _scan_video_windows_for_pages(
+            capture,
+            fps,
+            windows,
+            step,
+            target_to_insert_index,
+            hand_landmarker,
+        )
+
+        found_numbers = {
+            num for item in best_by_key.values() for num in item.missing_numbers
+        }
+        missing_still = [
+            num for num in target_to_insert_index if num not in found_numbers
+        ]
+        if missing_still and windows != [(0, total_frame_count - 1)]:
+            fallback_hits = _scan_video_windows_for_pages(
+                capture,
+                fps,
+                [(0, total_frame_count - 1)],
+                step,
+                {num: target_to_insert_index[num] for num in missing_still},
+                hand_landmarker,
+            )
+            best_by_key.update(fallback_hits)
+            found_numbers = {
+                num
+                for item in best_by_key.values()
+                for num in item.missing_numbers
+            }
+            missing_still = [
+                num for num in target_to_insert_index if num not in found_numbers
+            ]
+
+        if missing_still and step > 1:
+            fine_hits = _scan_video_windows_for_pages(
+                capture,
+                fps,
+                windows,
+                1,
+                {num: target_to_insert_index[num] for num in missing_still},
+                hand_landmarker,
+            )
+            best_by_key.update(fine_hits)
+    finally:
+        capture.release()
+        if hand_landmarker is not None:
+            hand_landmarker.close()
+
+    unreadable_fps = _build_pdf_anchor_fingerprints(
+        pdf_report.pdf_path,
+        {p for pages in unreadable_by_target.values() for p in pages},
+    )
+    recovered: list[RecoveredVideoPage] = []
+    seen_targets: set[int] = set()
+    for item in sorted(
+        best_by_key.values(),
+        key=lambda rec: (rec.insert_before_pdf_index, rec.missing_numbers[0]),
+    ):
+        if np.any(item.hand_mask):
+            item.cleaned_frame = _remove_hand(item.frame, item.hand_mask)
+        if unreadable_fps:
+            empty_mask = np.zeros(item.cleaned_frame.shape[:2], dtype=np.uint8)
+            cand_fp = _page_fingerprint(
+                FrameCandidate(
+                    item.cleaned_frame,
+                    empty_mask,
+                    empty_mask,
+                    item.cleaned_frame,
+                    item.sharpness,
+                ),
+                "",
+            )
+            already_present = any(
+                _registered_pages_match(unreadable_fps[upage], cand_fp)
+                for num in item.missing_numbers
+                for upage in unreadable_by_target.get(num, ())
+                if upage in unreadable_fps
+            )
+            if already_present:
+                continue
+        unique_missing = tuple(
+            num for num in item.missing_numbers if num not in seen_targets
+        )
+        if not unique_missing:
+            continue
+        item.missing_numbers = unique_missing
+        seen_targets.update(unique_missing)
+        recovered.append(item)
+
+    not_found = sorted(
+        num for num in target_to_insert_index if num not in seen_targets
+    )
+    return recovered, not_found
+
+
+def _prompt_for_missing_page_additions(
+    recovered_pages: list[RecoveredVideoPage], *, auto_confirm: bool = False
+) -> list[RecoveredVideoPage]:
+    if not recovered_pages:
+        return []
+    if auto_confirm:
+        return recovered_pages
+    if not sys.stdin.isatty():
+        print(
+            "Non-interactive mode: skipping PDF edit. Re-run with --yes to "
+            "add recovered pages automatically."
+        )
+        return []
+
+    available_numbers = {
+        num for page in recovered_pages for num in page.missing_numbers
+    }
+    while True:
+        try:
+            selection = input(
+                "Add recovered page(s) to PDF? "
+                "(Enter=all, e.g. 12,13, q=cancel): "
+            ).strip()
+        except EOFError:
+            print("\nNo input received; cancelling.")
+            return []
+        lowered = selection.casefold()
+        if lowered in {"", "y", "yes", "all"}:
+            return recovered_pages
+        if lowered in {"q", "quit", "n", "no"}:
+            return []
+        try:
+            chosen = _parse_int_ranges(selection)
+        except ValueError as error:
+            print(f"Invalid selection: {error}")
+            continue
+        unknown = sorted(num for num in chosen if num not in available_numbers)
+        if unknown:
+            print(
+                "Page(s) not in recovered list: "
+                + ", ".join(str(num) for num in unknown)
+            )
+            continue
+        selected_items: list[RecoveredVideoPage] = []
+        for page in recovered_pages:
+            subset = tuple(num for num in page.missing_numbers if num in chosen)
+            if subset:
+                selected_items.append(
+                    RecoveredVideoPage(
+                        printed_numbers=page.printed_numbers,
+                        missing_numbers=subset,
+                        insert_before_pdf_index=page.insert_before_pdf_index,
+                        frame=page.frame,
+                        cleaned_frame=page.cleaned_frame,
+                        hand_mask=page.hand_mask,
+                        sharpness=page.sharpness,
+                        timestamp_seconds=page.timestamp_seconds,
+                        hand_obstructed=page.hand_obstructed,
+                    )
+                )
+        return selected_items
+
+
+def _target_pdf_page_dimensions(pdf_path: Path) -> tuple[float, float]:
+    widths: list[float] = []
+    heights: list[float] = []
+    with pypdfium2.PdfDocument(str(pdf_path)) as document:
+        for page in document:
+            width_pt, height_pt = page.get_size()
+            if width_pt > 0 and height_pt > 0:
+                widths.append(width_pt)
+                heights.append(height_pt)
+    if not widths or not heights:
+        return (612.0, 792.0)
+    return (float(np.median(widths)), float(np.median(heights)))
+
+
+def _insert_recovered_pages_into_pdf(
+    pdf_report: PdfMissingReport,
+    confirmed_pages: list[RecoveredVideoPage],
+    *,
+    auto_crop: bool = False,
+) -> int:
+    target_width_pt, target_height_pt = _target_pdf_page_dimensions(
+        pdf_report.pdf_path
+    )
+    footer_height = (
+        _PDF_SYNTHETIC_FOOTER_HEIGHT_PT
+        if pdf_report.has_synthetic_footer
+        and target_height_pt > _PDF_SYNTHETIC_FOOTER_HEIGHT_PT * 3
+        else 0
+    )
+    image_box_height = target_height_pt - footer_height
+
+    rendered_entries: list[tuple[int, Image.Image, int]] = []
+    for item in confirmed_pages:
+        frame = item.cleaned_frame
+        cropped = _straighten_page(frame) if auto_crop else None
+        source_bgr = cropped if cropped is not None else frame
+        rgb_image = Image.fromarray(cv2.cvtColor(source_bgr, cv2.COLOR_BGR2RGB))
+
+        if not pdf_report.is_spread and (
+            len(item.printed_numbers) == 2
+            or rgb_image.width / max(1, rgb_image.height) > 1.25
+        ):
+            enhanced_spread = ImageOps.autocontrast(rgb_image, cutoff=1)
+            left_img, right_img = _split_spread_image(enhanced_spread)
+            for num in item.missing_numbers:
+                if (
+                    len(item.printed_numbers) == 2
+                    and num == item.printed_numbers[1]
+                ):
+                    rendered_entries.append(
+                        (item.insert_before_pdf_index, right_img, num)
+                    )
+                else:
+                    rendered_entries.append(
+                        (item.insert_before_pdf_index, left_img, num)
+                    )
+        else:
+            if not pdf_report.is_spread:
+                rgb_image = ImageOps.autocontrast(rgb_image, cutoff=1)
+            rendered_entries.append(
+                (
+                    item.insert_before_pdf_index,
+                    rgb_image,
+                    item.missing_numbers[0],
+                )
+            )
+
+    temporary_fragment: Path | None = None
+    temporary_output: Path | None = None
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=".video-to-pdf-recover-",
+            dir=str(pdf_report.pdf_path.parent),
+        ) as temporary_directory:
+            temp_dir = Path(temporary_directory)
+            temporary_fragment = temp_dir / "fragment.pdf"
+            temporary_output = temp_dir / "merged.pdf"
+
+            fragment = canvas.Canvas(
+                str(temporary_fragment), pageCompression=1
+            )
+            for _, pil_page, _ in rendered_entries:
+                scale = min(
+                    target_width_pt / pil_page.width,
+                    image_box_height / pil_page.height,
+                )
+                draw_width = pil_page.width * scale
+                draw_height = pil_page.height * scale
+                page_width = max(draw_width, target_width_pt)
+                page_height = draw_height + footer_height
+                offset_x = (page_width - draw_width) / 2
+                fragment.setPageSize((page_width, page_height))
+                fragment.drawImage(
+                    ImageReader(pil_page),
+                    offset_x,
+                    footer_height,
+                    width=draw_width,
+                    height=draw_height,
+                )
+                fragment.showPage()
+            fragment.save()
+
+            with (
+                pikepdf.Pdf.open(pdf_report.pdf_path) as base_pdf,
+                pikepdf.Pdf.open(temporary_fragment) as add_pdf,
+            ):
+                grouped: list[tuple[int, list[Any]]] = []
+                for (insert_idx, _, _), new_page in zip(
+                    rendered_entries, add_pdf.pages
+                ):
+                    if grouped and grouped[-1][0] == insert_idx:
+                        grouped[-1][1].append(new_page)
+                    else:
+                        grouped.append((insert_idx, [new_page]))
+                for insert_idx, pages_group in sorted(
+                    grouped, key=lambda pair: pair[0], reverse=True
+                ):
+                    for offset, page_obj in enumerate(pages_group):
+                        base_pdf.pages.insert(insert_idx + offset, page_obj)
+                base_pdf.save(temporary_output)
+
+            expected_count = pdf_report.page_count + len(rendered_entries)
+            _verify_pdf_output(temporary_output, expected_count)
+            os.replace(temporary_output, pdf_report.pdf_path)
+    except pikepdf.PdfError as error:
+        raise RuntimeError(f"Could not update PDF: {error}") from error
+    return len(rendered_entries)
+
+
+def add_missing_pages_from_video(
+    video_path: Path,
+    pdf_path: Path,
+    *,
+    pages_selection: str | None = None,
+    auto_crop: bool = False,
+    auto_confirm: bool = False,
+) -> int:
+    """Find missing PDF pages, locate them in the source video, and insert them."""
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video file does not exist: {video_path}")
+
+    pdf_report = find_missing_pdf_pages(pdf_path, report=True)
+    if pages_selection is not None and pages_selection.strip():
+        requested = sorted(_parse_int_ranges(pages_selection))
+        if not requested:
+            raise ValueError("Specify at least one page number to recover.")
+        target_gaps = [
+            MissingPageGap(
+                missing_numbers=(num,),
+                insert_before_pdf_index=_insertion_index_for_printed_page(
+                    num, pdf_report.page_numbers
+                ),
+                prev_pdf_page=None,
+                prev_printed=None,
+                next_pdf_page=None,
+                next_printed=None,
+            )
+            for num in requested
+        ]
+    else:
+        target_gaps = pdf_report.gaps
+
+    if not target_gaps:
+        print("No missing pages to search for.")
+        return 0
+
+    missing_list = ", ".join(
+        str(num) for gap in target_gaps for num in gap.missing_numbers
+    )
+    print(f"Searching {video_path} for missing page(s): {missing_list}...")
+    recovered, not_found = _search_video_for_missing_pages(
+        video_path, pdf_report, target_gaps
+    )
+    if not_found:
+        print(
+            "Could not find printed page(s) in video: "
+            + ", ".join(str(num) for num in not_found)
+        )
+    if not recovered:
+        print("No missing pages could be recovered from the video.")
+        return 0
+
+    print(f"Found {len(recovered)} matching frame(s) in {video_path}:")
+    for item in recovered:
+        pages_label = ", ".join(str(n) for n in item.missing_numbers)
+        hand_note = "hand-masked fallback" if item.hand_obstructed else "clear"
+        print(
+            f"  Printed page(s) {pages_label} -> video "
+            f"{item.timestamp_seconds:.1f}s (sharpness {item.sharpness:.1f}, "
+            f"{hand_note}; insert before PDF page "
+            f"{item.insert_before_pdf_index + 1})"
+        )
+
+    confirmed = _prompt_for_missing_page_additions(
+        recovered, auto_confirm=auto_confirm
+    )
+    if not confirmed:
+        print("No pages added.")
+        return 0
+
+    inserted_count = _insert_recovered_pages_into_pdf(
+        pdf_report, confirmed, auto_crop=auto_crop
+    )
+    print(
+        f"Added {inserted_count} page(s) to {pdf_report.pdf_path} "
+        f"(total pages: {pdf_report.page_count + inserted_count})."
+    )
+    return inserted_count
 
 
 def _prompt_for_page_deletions(page_count: int) -> set[int]:
@@ -975,22 +1898,18 @@ def _write_pdf_from_images(
     page_paths: list[Path], pdf_path: Path, dpi: int
 ) -> None:
     document = canvas.Canvas(str(pdf_path), pageCompression=1)
-    footer_height = 24
-    for page_number, page_path in enumerate(page_paths, start=1):
+    for page_path in page_paths:
         with Image.open(page_path) as image:
             width, height = image.size
         image_size = (width * 72 / dpi, height * 72 / dpi)
-        page_size = (image_size[0], image_size[1] + footer_height)
-        document.setPageSize(page_size)
+        document.setPageSize(image_size)
         document.drawImage(
             ImageReader(str(page_path)),
             0,
-            footer_height,
+            0,
             width=image_size[0],
             height=image_size[1],
         )
-        document.setFont("Helvetica", 9)
-        document.drawCentredString(page_size[0] / 2, 7, str(page_number))
         document.showPage()
     document.save()
 
@@ -1071,9 +1990,20 @@ def convert_video_to_pdf(
     sample_interval: float = 0.1,
     dpi: int = 150,
     auto_crop: bool = False,
+    status_callback: Callable[[str], None] | None = None,
+    progress_callback: Callable[[str, float | None], None] | None = None,
 ) -> int:
     """Create a PDF from the sharpest clear frame in each hand-to-hand interval."""
-    _status("Working on it...")
+    def report_status(message: str) -> None:
+        _status(message)
+        if status_callback is not None:
+            status_callback(message)
+
+    def report_progress(stage: str, progress: float | None) -> None:
+        if progress_callback is not None:
+            progress_callback(stage, progress)
+
+    report_status("Working on it...")
     if sample_interval <= 0:
         raise ValueError("Sample interval must be greater than zero.")
     if dpi <= 0:
@@ -1102,24 +2032,24 @@ def convert_video_to_pdf(
         else None
     )
     if total_frame_count is None:
-        _status(f"Video found: {video_path} ({fps:.2f} FPS)")
+        report_status(f"Video found: {video_path} ({fps:.2f} FPS)")
     else:
         duration_seconds = total_frame_count / fps
-        _status(
+        report_status(
             f"Video found: {video_path} "
             f"({duration_seconds:.1f} seconds, {fps:.2f} FPS)"
         )
-    _status("Conversion begins: sampling frames and detecting hands...")
+    report_status("Conversion begins: sampling frames and detecting hands...")
     frame_step = max(1, round(fps * sample_interval))
     hand_recheck_step = min(
         frame_step, max(1, round(fps * _HAND_RECHECK_INTERVAL_SECONDS))
     )
-    _status(
+    report_status(
         "Sampling for hand appearances every "
         f"{hand_recheck_step / fps:.2f} seconds; keeping the sharpest clear "
         "frame between appearances."
     )
-    _status("Preparing hand detector (first run may download its model)...")
+    report_status("Preparing hand detector (first run may download its model)...")
 
     progress_step = max(1, round(fps))
     next_sample_frame = 0
@@ -1165,6 +2095,13 @@ def convert_video_to_pdf(
                     )
                 sys.stderr.write(f"\rScanning frames: {progress}")
                 sys.stderr.flush()
+                if total_frame_count is None:
+                    report_status(f"Scanning video frames: {progress}")
+                    report_progress("Scanning video frames", None)
+                else:
+                    fraction = min(frame_number / total_frame_count, 1.0)
+                    report_status(f"Scanning video frames: {progress}")
+                    report_progress("Scanning video frames", fraction)
                 progress_started = True
                 next_progress_frame = frame_number + progress_step
             if frame_number >= next_sample_frame:
@@ -1249,28 +2186,30 @@ def convert_video_to_pdf(
             "No unobstructed page frames were found in the video."
         )
 
-    _status(
+    report_status(
         f"Hand check: skipped {hand_obstructed_count} sampled frame(s) "
         "with hands over the page."
     )
-    _status(
+    report_status(
         "Clear-frame selection: "
         f"{len(selected_frames)} sharpest unobstructed frame(s), one per "
         "hand-appearance interval."
     )
     if hand_appearance_count:
-        _status(
+        report_status(
             f"Hand appearances: {hand_appearance_count}; "
             f"clear captures: {len(selected_frames)}."
         )
         if len(selected_frames) != hand_appearance_count:
-            _status(
+            report_status(
                 "Warning: not every hand appearance yielded a clear page "
                 "capture; review the hand detections and video boundaries."
             )
+    report_status("Reading page numbers and checking the selected frames...")
     page_numbers_available = _check_page_number_sequence(
         selected_frames, report=False
     )
+    report_status("Identifying duplicate pages...")
     selected_frames, duplicate_count = _deduplicate_pages(
         selected_frames, threshold=_DUPLICATE_HASH_THRESHOLD
     )
@@ -1279,7 +2218,7 @@ def convert_video_to_pdf(
             selected_frames,
             [candidate.printed_page_numbers for candidate in selected_frames],
         )
-    _status(
+    report_status(
         f"Duplicate filtering: removed {duplicate_count} duplicate page(s); "
         f"{len(selected_frames)} unique page(s) remain."
     )
@@ -1296,8 +2235,14 @@ def convert_video_to_pdf(
     ) as temporary_directory:
         temporary_path = Path(temporary_directory)
         page_paths: list[Path] = []
-        _status(f"Writing PDF: {len(selected_frames)} page(s)...")
+        report_status(
+            f"Writing PDF: adding {len(selected_frames)} page(s)..."
+        )
+        report_progress("Adding pages to PDF", 0.0)
         for page_number, candidate in enumerate(selected_frames, start=1):
+            report_status(
+                f"Adding page {page_number} of {len(selected_frames)} to PDF..."
+            )
             frame = candidate.cleaned_frame
             page = _straighten_page(frame) if auto_crop else None
             page_fallback = auto_crop and page is None
@@ -1313,10 +2258,13 @@ def convert_video_to_pdf(
                 page_path, format="JPEG", quality=95, optimize=True
             )
             page_paths.append(page_path)
+            report_progress(
+                "Adding pages to PDF", page_number / len(selected_frames)
+            )
 
         temporary_pdf = temporary_path / "output.pdf"
         _write_pdf_from_images(page_paths, temporary_pdf, dpi)
-        _status("PDF quality check: verifying every output page...")
+        report_status("PDF quality check: verifying every output page...")
         _verify_pdf_output(temporary_pdf, len(page_paths))
         os.replace(temporary_pdf, output_path)
 
@@ -1334,7 +2282,7 @@ def convert_video_to_pdf(
             kept_page_paths = [page_paths[index] for index in kept_indexes]
             edited_pdf = temporary_path / "edited.pdf"
             _write_pdf_from_images(kept_page_paths, edited_pdf, dpi)
-            _status("PDF quality check: verifying edited pages...")
+            report_status("PDF quality check: verifying edited pages...")
             _verify_pdf_output(edited_pdf, len(kept_page_paths))
             os.replace(edited_pdf, output_path)
             page_paths = kept_page_paths
@@ -1348,12 +2296,12 @@ def convert_video_to_pdf(
                 bool(np.any(candidate.hand_mask))
                 for candidate in selected_frames
             )
-            _status(
+            report_status(
                 f"Removed {len(pages_to_delete)} page(s); "
                 f"{len(page_paths)} page(s) remain."
             )
 
-    _status(
+    report_status(
         f"PDF quality check passed: all {len(page_paths)} page(s) are present "
         "and readable."
     )
@@ -1363,8 +2311,8 @@ def convert_video_to_pdf(
         f"({duplicate_count} duplicate page(s) removed; hand masked on "
         f"{hand_removed_count} page(s))."
     )
-    _status(f"Total pages: {len(selected_frames)}")
-    _status(f"Completed: {output_path}")
+    report_status(f"Total pages: {len(selected_frames)}")
+    report_status(f"Completed: {output_path}")
     if fallback_count:
         print(
             f"Warning: page boundaries were not detected for "
@@ -1382,9 +2330,11 @@ def build_parser() -> argparse.ArgumentParser:
             "duplicate pages."
         ),
         epilog=(
-            "Standalone commands (operate on an existing PDF only): "
+            "Standalone commands: "
             "video_to_pdf.py del <pdf> <pages>; "
-            "video_to_pdf.py single <pdf>"
+            "video_to_pdf.py single <pdf>; "
+            "video_to_pdf.py missing <pdf>; "
+            "video_to_pdf.py add-missing <video> <pdf>"
         ),
     )
     parser.add_argument("video", type=Path, help="Input video file")
@@ -1438,6 +2388,61 @@ def build_single_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_missing_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} missing",
+        description=(
+            "Check an existing PDF for missing printed page numbers."
+        ),
+    )
+    parser.add_argument("pdf", type=Path, help="Existing PDF file to inspect")
+    parser.add_argument(
+        "--video",
+        type=Path,
+        default=None,
+        help="Optional source video to search and prompt to add missing pages",
+    )
+    parser.add_argument(
+        "--auto-crop",
+        action="store_true",
+        help="Try to straighten recovered frames when --video is provided",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Automatically confirm adding recovered pages when --video is used",
+    )
+    return parser
+
+
+def build_add_missing_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} add-missing",
+        description=(
+            "Find missing printed pages in an existing PDF, search the "
+            "source video for them, and prompt to insert them."
+        ),
+    )
+    parser.add_argument("video", type=Path, help="Original source video file")
+    parser.add_argument("pdf", type=Path, help="Existing PDF file to update")
+    parser.add_argument(
+        "--pages",
+        default=None,
+        help='Optional printed page numbers/ranges to search for, e.g. "12,13"',
+    )
+    parser.add_argument(
+        "--auto-crop",
+        action="store_true",
+        help="Try to detect and straighten recovered frames before inserting",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Add recovered pages without prompting for confirmation",
+    )
+    return parser
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     command_line = list(sys.argv[1:] if argv is None else argv)
     if command_line and command_line[0].casefold() == "del":
@@ -1465,6 +2470,62 @@ def main(argv: Sequence[str] | None = None) -> int:
             ValueError,
             RuntimeError,
             pypdfium2.PdfiumError,
+        ) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    if command_line and command_line[0].casefold() == "missing":
+        missing_parser = build_missing_parser()
+        arguments = missing_parser.parse_args(command_line[1:])
+        try:
+            if arguments.video is not None:
+                add_missing_pages_from_video(
+                    arguments.video,
+                    arguments.pdf,
+                    auto_crop=arguments.auto_crop,
+                    auto_confirm=arguments.yes,
+                )
+            else:
+                pdf_report = find_missing_pdf_pages(arguments.pdf, report=True)
+                if pdf_report.gaps:
+                    print(
+                        "To recover and add missing pages from a source video, "
+                        f"run: {Path(sys.argv[0]).name} add-missing <video> "
+                        f'"{arguments.pdf}"'
+                    )
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            cv2.error,
+            pikepdf.PdfError,
+            pypdfium2.PdfiumError,
+            pytesseract.TesseractError,
+        ) as error:
+            print(f"Error: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    if command_line and command_line[0].casefold() == "add-missing":
+        add_parser = build_add_missing_parser()
+        arguments = add_parser.parse_args(command_line[1:])
+        try:
+            add_missing_pages_from_video(
+                arguments.video,
+                arguments.pdf,
+                pages_selection=arguments.pages,
+                auto_crop=arguments.auto_crop,
+                auto_confirm=arguments.yes,
+            )
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            cv2.error,
+            pikepdf.PdfError,
+            pypdfium2.PdfiumError,
+            pytesseract.TesseractError,
         ) as error:
             print(f"Error: {error}", file=sys.stderr)
             return 1

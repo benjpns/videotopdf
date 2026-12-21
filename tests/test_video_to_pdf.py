@@ -23,11 +23,13 @@ from video_to_pdf import (
     _perceptual_hash,
     _prompt_for_page_deletions,
     _remove_hand,
+    _select_consistent_page_sequence,
     _skin_color_mask,
     _straighten_page,
     _verify_pdf_output,
     convert_video_to_pdf,
     difference_hash,
+    find_missing_pdf_pages,
     main,
 )
 
@@ -670,7 +672,7 @@ class VideoToPdfTests(unittest.TestCase):
                         .strip()
                         for index in range(len(document))
                     ],
-                    ["1", "2"],
+                    ["", ""],
                 )
             self.assertEqual(len(written_pages), 2)
             self.assertGreater(int(written_pages[0][0, 0, 0]), 180)
@@ -722,7 +724,7 @@ class VideoToPdfTests(unittest.TestCase):
                 self.assertEqual(len(document), 1)
                 self.assertEqual(
                     document[0].get_textpage().get_text_range().strip(),
-                    "1",
+                    "",
                 )
 
     def test_13_hand_appearances_produce_13_page_captures(self) -> None:
@@ -995,6 +997,178 @@ class VideoToPdfTests(unittest.TestCase):
                 Path("output.pdf"),
                 sample_interval=0,
             )
+
+    def test_consistent_page_sequence_rejects_isolated_ocr_outlier(self) -> None:
+        raw = [(6,), (107,), (9,), (10,)]
+        self.assertEqual(
+            _select_consistent_page_sequence(raw),
+            [(6,), None, (9,), (10,)],
+        )
+
+    def test_missing_command_reports_gaps_in_spread_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            pdf_path = Path(temporary_directory) / "spread.pdf"
+            doc = canvas.Canvas(str(pdf_path), pagesize=(400, 220))
+            for idx in range(2):
+                doc.drawString(40, 100, f"Spread {idx + 1}")
+                doc.showPage()
+            doc.save()
+
+            output = StringIO()
+            with (
+                patch(
+                    "video_to_pdf._extract_printed_page_numbers",
+                    side_effect=[(10, 11), (14, 15)],
+                ),
+                redirect_stdout(output),
+            ):
+                result = main(["missing", str(pdf_path)])
+
+            self.assertEqual(result, 0)
+            text = output.getvalue()
+            self.assertIn("Missing printed page(s): 12-13", text)
+            self.assertIn("add-missing <video>", text)
+
+            report = None
+            with patch(
+                "video_to_pdf._extract_printed_page_numbers",
+                side_effect=[(10, 11), (14, 15)],
+            ):
+                report = find_missing_pdf_pages(pdf_path, report=False)
+            self.assertEqual(len(report.gaps), 1)
+            self.assertEqual(report.gaps[0].missing_numbers, (12, 13))
+            self.assertEqual(report.gaps[0].insert_before_pdf_index, 1)
+
+    def test_add_missing_recovers_spread_and_prompts_confirmation(self) -> None:
+        class InteractiveInput(StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            video_path = directory / "book.avi"
+            pdf_path = directory / "book.pdf"
+
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"MJPG"),
+                10,
+                (320, 180),
+            )
+            self.assertTrue(writer.isOpened(), "MJPG video writer is unavailable")
+            pages = []
+            colors = ((200, 40, 40), (40, 180, 40), (40, 40, 200))
+            for idx, label in enumerate(("Spread 10-11", "Spread 12-13", "Spread 14-15")):
+                frame = np.full((180, 320, 3), 245, dtype=np.uint8)
+                cv2.rectangle(frame, (20, 20), (300, 50), colors[idx], -1)
+                cv2.putText(
+                    frame,
+                    label,
+                    (20, 115),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (15, 15, 15),
+                    2,
+                )
+                pages.append(frame)
+                for _ in range(5):
+                    writer.write(frame)
+            writer.release()
+
+            doc = canvas.Canvas(str(pdf_path), pagesize=(320, 180))
+            for idx in (0, 2):
+                rgb = cv2.cvtColor(pages[idx], cv2.COLOR_BGR2RGB)
+                img_path = directory / f"src-{idx}.jpg"
+                Image.fromarray(rgb).save(img_path)
+                doc.drawImage(str(img_path), 0, 0, width=320, height=180)
+                doc.showPage()
+            doc.save()
+
+            def fake_ocr(candidate: FrameCandidate) -> tuple[int, ...] | None:
+                resized = cv2.resize(
+                    candidate.frame, (320, 180), interpolation=cv2.INTER_AREA
+                )
+                diffs = [
+                    float(np.mean(np.abs(resized.astype(float) - p.astype(float))))
+                    for p in pages
+                ]
+                best = int(np.argmin(diffs))
+                return ((10, 11), (12, 13), (14, 15))[best]
+
+            # 1) Cancelling with 'q' leaves PDF unchanged
+            cancel_out = StringIO()
+            with (
+                patch("video_to_pdf._create_hand_landmarker", side_effect=RuntimeError("no model")),
+                patch("video_to_pdf._extract_printed_page_numbers", side_effect=fake_ocr),
+                patch("video_to_pdf.sys.stdin", InteractiveInput("q\n")),
+                redirect_stdout(cancel_out),
+                redirect_stderr(StringIO()),
+            ):
+                cancel_res = main(["add-missing", str(video_path), str(pdf_path)])
+            self.assertEqual(cancel_res, 0)
+            self.assertIn("No pages added.", cancel_out.getvalue())
+            with pypdfium2.PdfDocument(str(pdf_path)) as doc_after_cancel:
+                self.assertEqual(len(doc_after_cancel), 2)
+
+            # 2) Confirming with Enter inserts the missing spread between pages 1 and 2
+            confirm_out = StringIO()
+            with (
+                patch("video_to_pdf._create_hand_landmarker", side_effect=RuntimeError("no model")),
+                patch("video_to_pdf._extract_printed_page_numbers", side_effect=fake_ocr),
+                patch("video_to_pdf.sys.stdin", InteractiveInput("\n")),
+                redirect_stdout(confirm_out),
+                redirect_stderr(StringIO()),
+            ):
+                confirm_res = main(["add-missing", str(video_path), str(pdf_path)])
+            self.assertEqual(confirm_res, 0)
+            self.assertIn("Added 1 page(s)", confirm_out.getvalue())
+            with pypdfium2.PdfDocument(str(pdf_path)) as doc_after_add:
+                self.assertEqual(len(doc_after_add), 3)
+
+    def test_add_missing_splits_spread_for_single_page_pdf(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            video_path = directory / "book.avi"
+            pdf_path = directory / "book_single.pdf"
+
+            writer = cv2.VideoWriter(
+                str(video_path),
+                cv2.VideoWriter_fourcc(*"MJPG"),
+                10,
+                (320, 180),
+            )
+            self.assertTrue(writer.isOpened(), "MJPG video writer is unavailable")
+            spread_12_13 = np.full((180, 320, 3), 245, dtype=np.uint8)
+            cv2.rectangle(spread_12_13, (20, 40), (120, 140), (200, 40, 40), -1)
+            cv2.rectangle(spread_12_13, (200, 40), (300, 140), (40, 40, 200), -1)
+            for _ in range(5):
+                writer.write(spread_12_13)
+            writer.release()
+
+            # Build a 3-page single-page PDF missing printed page 12 (has 11, 13, 14)
+            doc = canvas.Canvas(str(pdf_path), pagesize=(160, 180))
+            for _ in range(3):
+                doc.showPage()
+            doc.save()
+
+            out = StringIO()
+            with (
+                patch("video_to_pdf._create_hand_landmarker", side_effect=RuntimeError("no model")),
+                patch("video_to_pdf._extract_single_printed_page_number", side_effect=[(11,), (13,), (14,)]),
+                patch("video_to_pdf._extract_printed_page_numbers", return_value=(12, 13)),
+                redirect_stdout(out),
+                redirect_stderr(StringIO()),
+            ):
+                res = main(["add-missing", str(video_path), str(pdf_path), "--yes"])
+
+            self.assertEqual(res, 0)
+            self.assertIn("Added 1 page(s)", out.getvalue())
+            with pypdfium2.PdfDocument(str(pdf_path)) as updated:
+                self.assertEqual(len(updated), 4)
+                # Inserted page at index 1 should be the left half (reddish/blue BGR=(200,40,40))
+                inserted_pil = updated[1].render(scale=1).to_pil().convert("RGB")
+                pixel = inserted_pil.getpixel((inserted_pil.width // 2, inserted_pil.height // 2))
+                self.assertGreater(pixel[2], pixel[0])
 
 
 if __name__ == "__main__":
