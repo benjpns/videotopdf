@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from video_to_pdf import (
     _check_page_number_sequence,
     _deduplicate_pages,
     _detect_hand_mask,
+    delete_pdf_pages,
     _extract_printed_page_numbers,
     _hand_overlaps_page,
     _parse_page_numbers_to_delete,
@@ -328,6 +330,128 @@ class VideoToPdfTests(unittest.TestCase):
             ):
                 _verify_pdf_output(pdf_path, expected_page_count=2)
 
+    def test_pdf_quality_check_retries_once_then_continues_unverified(
+        self,
+    ) -> None:
+        timeout = subprocess.TimeoutExpired("verify-pdf", 200)
+        status = StringIO()
+        with (
+            patch(
+                "video_to_pdf.subprocess.run",
+                side_effect=[timeout, timeout],
+            ) as run,
+            redirect_stderr(status),
+        ):
+            verified = _verify_pdf_output(Path("output.pdf"), 1)
+
+        self.assertFalse(verified)
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(
+            all(
+                call.kwargs["timeout"] == 200
+                for call in run.call_args_list
+            )
+        )
+        self.assertIn("retrying once", status.getvalue())
+        self.assertIn("continuing without verification", status.getvalue())
+
+    def test_pdf_quality_check_succeeds_after_one_timeout(self) -> None:
+        timeout = subprocess.TimeoutExpired("verify-pdf", 200)
+        status = StringIO()
+        with (
+            patch(
+                "video_to_pdf.subprocess.run",
+                side_effect=[
+                    timeout,
+                    subprocess.CompletedProcess("verify-pdf", 0),
+                ],
+            ) as run,
+            redirect_stderr(status),
+        ):
+            verified = _verify_pdf_output(Path("output.pdf"), 1)
+
+        self.assertTrue(verified)
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("retrying once", status.getvalue())
+
+    def test_page_deletion_continues_after_quality_check_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            pdf_path = Path(temporary_directory) / "two-pages.pdf"
+            document = canvas.Canvas(str(pdf_path))
+            document.showPage()
+            document.showPage()
+            document.save()
+            timeout = subprocess.TimeoutExpired("verify-pdf", 200)
+            status = StringIO()
+
+            with (
+                patch(
+                    "video_to_pdf.subprocess.run",
+                    side_effect=[timeout, timeout],
+                ),
+                redirect_stderr(status),
+            ):
+                remaining_count = delete_pdf_pages(pdf_path, "2")
+
+            self.assertEqual(remaining_count, 1)
+            self.assertIn("continuing without verification", status.getvalue())
+            with pypdfium2.PdfDocument(str(pdf_path)) as result:
+                self.assertEqual(len(result), 1)
+
+    def test_video_conversion_can_skip_interactive_page_deletion_prompt(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            video_path = Path(temporary_directory) / "input.mov"
+            video_path.touch()
+            pdf_path = Path(temporary_directory) / "output.pdf"
+            frame = np.full((120, 160, 3), 220, dtype=np.uint8)
+            empty_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+            frames = iter(((True, frame), (False, None)))
+            capture = SimpleNamespace(
+                isOpened=lambda: True,
+                get=lambda prop: (
+                    1.0
+                    if prop in (cv2.CAP_PROP_FPS, cv2.CAP_PROP_FRAME_COUNT)
+                    else 0.0
+                ),
+                read=lambda: next(frames),
+                release=lambda: None,
+            )
+            status = StringIO()
+
+            with (
+                patch("video_to_pdf.cv2.VideoCapture", return_value=capture),
+                patch(
+                    "video_to_pdf._create_hand_landmarker",
+                    return_value=SimpleNamespace(close=lambda: None),
+                ),
+                patch(
+                    "video_to_pdf._detect_hand_mask",
+                    return_value=(empty_mask, empty_mask),
+                ),
+                patch("video_to_pdf._hand_overlaps_page", return_value=False),
+                patch("video_to_pdf._remove_hand", side_effect=lambda image, _mask: image),
+                patch("video_to_pdf._sharpness", return_value=1.0),
+                patch("video_to_pdf._check_page_number_sequence", return_value=False),
+                patch(
+                    "video_to_pdf._deduplicate_pages",
+                    side_effect=lambda candidates, **_kwargs: (candidates, 0),
+                ),
+                patch(
+                    "video_to_pdf._prompt_for_page_deletions"
+                ) as deletion_prompt,
+                redirect_stderr(status),
+            ):
+                convert_video_to_pdf(
+                    video_path,
+                    pdf_path,
+                    prompt_for_deletions=False,
+                )
+
+            deletion_prompt.assert_not_called()
+            self.assertTrue(pdf_path.is_file())
+
     def test_difference_hash_recognizes_matching_frames(self) -> None:
         frame = np.zeros((120, 160, 3), dtype=np.uint8)
         cv2.putText(frame, "Page 1", (15, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
@@ -627,11 +751,12 @@ class VideoToPdfTests(unittest.TestCase):
                 patch(
                     "video_to_pdf._prompt_for_page_deletions",
                     return_value=set(),
-                ),
+                ) as deletion_prompt,
                 patch(
                     "video_to_pdf.Image.fromarray",
                     side_effect=capture_page_image,
                 ),
+                patch("video_to_pdf._verify_pdf_output") as verify_pdf,
                 redirect_stderr(status),
             ):
                 result = main(
@@ -644,6 +769,7 @@ class VideoToPdfTests(unittest.TestCase):
                 )
 
             self.assertEqual(result, 0)
+            deletion_prompt.assert_called_once_with(2)
             status_text = status.getvalue()
             expected_messages = [
                 "Working on it...",
@@ -655,12 +781,13 @@ class VideoToPdfTests(unittest.TestCase):
                 "Page-number check: no internal gaps detected before PDF creation.",
                 "Duplicate filtering: removed 0 duplicate page(s); 2 unique page(s) remain.",
                 "Writing PDF:",
-                "PDF quality check passed: all 2 page(s) are present and readable.",
+                "PDF quality check skipped for video conversion; output was not render-verified.",
                 "Total pages: 2",
                 "Completed:",
             ]
             positions = [status_text.index(message) for message in expected_messages]
             self.assertEqual(positions, sorted(positions))
+            verify_pdf.assert_not_called()
             self.assertTrue(pdf_path.is_file())
             with pypdfium2.PdfDocument(str(pdf_path)) as document:
                 self.assertEqual(len(document), 2)

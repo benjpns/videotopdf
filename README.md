@@ -36,13 +36,17 @@ if no boundary is found, the full frame is used.
 The terminal shows conversion stages, frame-scan progress, the number of clear
 frames selected, detected hand appearances, pages removed as duplicates, and
 the final page count. Similar page images or OCR text are filtered, keeping the
-sharpest frame for each unique page. After the PDF is created and verified, an
-interactive terminal prompts for pages to delete (for example `2, 4-6`).
-Press Enter or type `q` to keep all pages. At least one page must remain. The
-edited PDF is verified again. The app does not add its own page numbers;
+sharpest frame for each unique page. The video-to-PDF workflow skips the
+page-by-page output quality check. Interactive CLI runs prompt for pages to
+delete (for example `2, 4-6`); press Enter or type `q` to keep all pages. The
+Streamlit app skips this terminal prompt and keeps all pages. At least one page
+must remain when deleting pages. The app does not add its own page numbers;
 printed numbers in the original page images remain unchanged. Non-interactive
-runs skip this prompt. The output PDF is checked to confirm every final page is
-present and readable.
+CLI runs also skip the deletion prompt. The separate PDF editing, splitting,
+and recovery operations still run quality checks. Each quality-check attempt
+is limited to 200 seconds and is retried once if it times out. If both attempts
+time out, the app warns that the output is unverified and continues; other
+quality-check failures still stop the operation.
 The first run downloads the MediaPipe hand model (about 8 MB) to the local
 application cache. Hand removal uses OpenCV inpainting and is approximate;
 MediaPipe may miss hands in some views. Use a smaller `--sample-interval` if

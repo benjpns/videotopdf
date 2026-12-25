@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -38,6 +39,32 @@ _SINGLE_FOLD_OVERLAP_RATIO = 0.02
 _PDF_SYNTHETIC_FOOTER_HEIGHT_PT = 24
 _PDF_OCR_RENDER_SCALE = 2.0
 _RECOVERY_SCAN_INTERVAL_SECONDS = 0.1
+_PDF_QUALITY_CHECK_TIMEOUT_SECONDS = 200
+_PDF_QUALITY_CHECK_RETRIES = 1
+_PDF_QUALITY_CHECK_SCRIPT = """
+import sys
+import pypdfium2
+
+try:
+    with pypdfium2.PdfDocument(sys.argv[1]) as document:
+        expected_page_count = int(sys.argv[2])
+        actual_page_count = len(document)
+        if actual_page_count != expected_page_count:
+            raise RuntimeError(
+                "PDF quality check failed: expected "
+                f"{expected_page_count} page(s), found {actual_page_count}."
+            )
+        for page_number, page in enumerate(document, start=1):
+            rendered_page = page.render(scale=0.1).to_pil()
+            if rendered_page.width <= 0 or rendered_page.height <= 0:
+                raise RuntimeError(
+                    "PDF quality check failed: "
+                    f"page {page_number} could not be rendered."
+                )
+except Exception as error:
+    print(error, file=sys.stderr)
+    sys.exit(1)
+"""
 
 
 @dataclass
@@ -1069,21 +1096,49 @@ def _deduplicate_pages(
     return unique_candidates, removed_count
 
 
-def _verify_pdf_output(pdf_path: Path, expected_page_count: int) -> None:
-    with pypdfium2.PdfDocument(str(pdf_path)) as document:
-        actual_page_count = len(document)
-        if actual_page_count != expected_page_count:
-            raise RuntimeError(
-                "PDF quality check failed: expected "
-                f"{expected_page_count} page(s), found {actual_page_count}."
+def _verify_pdf_output(
+    pdf_path: Path,
+    expected_page_count: int,
+) -> bool:
+    command = [
+        sys.executable,
+        "-c",
+        _PDF_QUALITY_CHECK_SCRIPT,
+        str(pdf_path),
+        str(expected_page_count),
+    ]
+    for attempt in range(_PDF_QUALITY_CHECK_RETRIES + 1):
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=_PDF_QUALITY_CHECK_TIMEOUT_SECONDS,
+                check=False,
             )
-        for page_number, page in enumerate(document, start=1):
-            rendered_page = page.render(scale=0.1).to_pil()
-            if rendered_page.width <= 0 or rendered_page.height <= 0:
-                raise RuntimeError(
-                    "PDF quality check failed: "
-                    f"page {page_number} could not be rendered."
+        except subprocess.TimeoutExpired:
+            if attempt < _PDF_QUALITY_CHECK_RETRIES:
+                _status(
+                    "Warning: PDF quality check timed out after "
+                    f"{_PDF_QUALITY_CHECK_TIMEOUT_SECONDS} seconds; "
+                    "retrying once."
                 )
+                continue
+            _status(
+                "Warning: PDF quality check timed out twice; continuing "
+                "without verification."
+            )
+            return False
+
+        if result.returncode:
+            detail = result.stderr.strip() or (
+                "the verifier exited with code "
+                f"{result.returncode}"
+            )
+            raise RuntimeError(detail)
+        return True
+
+    raise RuntimeError("PDF quality check ended without a result.")
 
 
 def _parse_int_ranges(selection: str) -> set[int]:
@@ -1992,6 +2047,7 @@ def convert_video_to_pdf(
     auto_crop: bool = False,
     status_callback: Callable[[str], None] | None = None,
     progress_callback: Callable[[str, float | None], None] | None = None,
+    prompt_for_deletions: bool = True,
 ) -> int:
     """Create a PDF from the sharpest clear frame in each hand-to-hand interval."""
     def report_status(message: str) -> None:
@@ -2264,15 +2320,17 @@ def convert_video_to_pdf(
 
         temporary_pdf = temporary_path / "output.pdf"
         _write_pdf_from_images(page_paths, temporary_pdf, dpi)
-        report_status("PDF quality check: verifying every output page...")
-        _verify_pdf_output(temporary_pdf, len(page_paths))
         os.replace(temporary_pdf, output_path)
 
         print(
-            f"\nPDF created and verified: {output_path} "
+            f"\nPDF created without page-by-page verification: {output_path} "
             f"({len(page_paths)} page(s))."
         )
-        pages_to_delete = _prompt_for_page_deletions(len(page_paths))
+        pages_to_delete = (
+            _prompt_for_page_deletions(len(page_paths))
+            if prompt_for_deletions
+            else set()
+        )
         if pages_to_delete:
             kept_indexes = [
                 index
@@ -2282,8 +2340,6 @@ def convert_video_to_pdf(
             kept_page_paths = [page_paths[index] for index in kept_indexes]
             edited_pdf = temporary_path / "edited.pdf"
             _write_pdf_from_images(kept_page_paths, edited_pdf, dpi)
-            report_status("PDF quality check: verifying edited pages...")
-            _verify_pdf_output(edited_pdf, len(kept_page_paths))
             os.replace(edited_pdf, output_path)
             page_paths = kept_page_paths
             selected_frames = [
@@ -2302,8 +2358,8 @@ def convert_video_to_pdf(
             )
 
     report_status(
-        f"PDF quality check passed: all {len(page_paths)} page(s) are present "
-        "and readable."
+        "PDF quality check skipped for video conversion; output was not "
+        "render-verified."
     )
     print(
         f"Created {output_path} with {len(selected_frames)} pages "

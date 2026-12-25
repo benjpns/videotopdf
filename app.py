@@ -405,6 +405,7 @@ if task == "Create a PDF":
                             auto_crop=auto_crop,
                             status_callback=update_status,
                             progress_callback=update_progress,
+                            prompt_for_deletions=False,
                         )
                 pdf_data = output_path.read_bytes()
             _store_pdf(output_name, pdf_data, "Created")
@@ -509,11 +510,13 @@ elif task == "Split two-page spreads":
         disabled=pdf_upload is None,
         use_container_width=True,
     ):
+        logs = StringIO()
         try:
             with tempfile.TemporaryDirectory(prefix="video-to-pdf-web-") as directory:
                 pdf_path = _save_upload(pdf_upload, directory)
                 with st.spinner("Splitting and checking the PDF..."):
-                    output_path = split_pdf_spreads(pdf_path)
+                    with redirect_stdout(logs), redirect_stderr(logs):
+                        output_path = split_pdf_spreads(pdf_path)
                 pdf_data = output_path.read_bytes()
                 output_name = output_path.name
             _store_pdf(output_name, pdf_data, "Created")
@@ -527,6 +530,7 @@ elif task == "Split two-page spreads":
             )
         except _PROCESSING_ERRORS as error:
             st.error(f"Could not split the PDF: {error}")
+        _show_logs(logs)
 
 else:
     st.write(
@@ -545,11 +549,15 @@ else:
         disabled=pdf_upload is None or not pages_to_delete.strip() or not confirmed,
         use_container_width=True,
     ):
+        logs = StringIO()
         try:
             with tempfile.TemporaryDirectory(prefix="video-to-pdf-web-") as directory:
                 pdf_path = _save_upload(pdf_upload, directory)
                 with st.spinner("Removing pages and checking the PDF..."):
-                    remaining_count = delete_pdf_pages(pdf_path, pages_to_delete)
+                    with redirect_stdout(logs), redirect_stderr(logs):
+                        remaining_count = delete_pdf_pages(
+                            pdf_path, pages_to_delete
+                        )
                 pdf_data = pdf_path.read_bytes()
                 output_name = Path(pdf_upload.name).name
             _store_pdf(output_name, pdf_data, "Edited")
@@ -563,5 +571,6 @@ else:
             )
         except _PROCESSING_ERRORS as error:
             st.error(f"Could not remove pages: {error}")
+        _show_logs(logs)
 
 _render_pdf_library(pdf_library_panel)
