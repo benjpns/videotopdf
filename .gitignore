@@ -4,3 +4,11 @@ dist/
 __pycache__/
 *.pyc
 .pytest_cache/
+.video-to-pdf-*/
+*.MOV
+*.mov
+*.pdf
+*.jpg
+*.jpeg
+*.png
+*.gif
